@@ -129,7 +129,12 @@ def status_endpoint():
             "Europe PMC",
             "arXiv",
             "DataCite",
-            "Semantic Scholar"
+            "Semantic Scholar",
+            "DOAJ",
+            "Open Library",
+            "PubMed",
+            "OpenAIRE",
+            "HAL"
         ]
     }
 
@@ -367,7 +372,12 @@ async def analyze_document(
                     "Europe PMC",
                     "arXiv",
                     "DataCite",
-                    "Semantic Scholar"
+                    "Semantic Scholar",
+                    "DOAJ",
+                    "Open Library",
+                    "PubMed",
+                    "OpenAIRE",
+                    "HAL"
                 ]
             },
             "citation_consistency": {
@@ -594,7 +604,7 @@ async def verify_single_citation(payload: CitationVerifyRequest):
             "code": "SUPHELI_VEYA_UYDURMA",
             "is_fabricated": True,
             "label": "✕ Kaynak Bulunamadı — Muhtemel Uydurma (Halüsinasyon) Kaynak",
-            "summary": "7 küresel akademik veri tabanında (Crossref, OpenAlex, DBLP, Europe PMC, Semantic Scholar, arXiv, DataCite) eşleşen bir yayın bulunamadı."
+            "summary": "12 küresel ve çok dilli akademik veri tabanında (Crossref, OpenAlex, DBLP, Europe PMC, Semantic Scholar, arXiv, DataCite, DOAJ, Open Library, PubMed, OpenAIRE, HAL) eşleşen bir yayın bulunamadı."
         }
 
     # 2. Alan Bazlı Künye Hata Karşılaştırma Tablosu
@@ -996,7 +1006,12 @@ async def analyze_article_references(
                     "Europe PMC",
                     "arXiv",
                     "DataCite",
-                    "Semantic Scholar"
+                    "Semantic Scholar",
+                    "DOAJ",
+                    "Open Library",
+                    "PubMed",
+                    "OpenAIRE",
+                    "HAL"
                 ]
             },
             "citation_consistency": {

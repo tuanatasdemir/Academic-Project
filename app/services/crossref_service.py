@@ -1,5 +1,6 @@
 import asyncio
 import os
+from urllib.parse import quote
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -638,6 +639,299 @@ async def _search_semantic_scholar(client: httpx.AsyncClient, clean_title: str, 
     return res
 
 
+
+def _standardize_doaj_item(item: dict[str, Any]) -> dict[str, Any]:
+    """DOAJ (Directory of Open Access Journals) API yanıtını standart şemaya dönüştürür."""
+    bib = item.get("bibjson") or {}
+    real_title = (bib.get("title") or "").strip()
+
+    authors_list: list[str] = []
+    for auth in bib.get("author") or []:
+        name = (auth.get("name") or "").strip()
+        if name:
+            authors_list.append(name.split()[-1])
+
+    year_raw = bib.get("year")
+    year = int(year_raw) if (year_raw and str(year_raw).isdigit()) else None
+
+    doi = None
+    for ident in bib.get("identifier") or []:
+        if (ident.get("type") or "").lower() == "doi" and ident.get("id"):
+            doi = ident["id"].strip()
+            break
+
+    journal = (bib.get("journal") or {}).get("title") or ""
+    start_p = bib.get("start_page")
+    end_p = bib.get("end_page")
+    pages = f"{start_p}-{end_p}" if (start_p and end_p) else (start_p or None)
+
+    url = None
+    for link in bib.get("link") or []:
+        if link.get("url"):
+            url = link["url"]
+            break
+
+    return {
+        "source_api": "DOAJ (Open Access)",
+        "title": real_title,
+        "authors": authors_list,
+        "year": year,
+        "pages": pages,
+        "doi": doi,
+        "journal": journal,
+        "abstract": (bib.get("abstract") or "").strip(),
+        "url": url,
+    }
+
+
+def _standardize_openlibrary_item(item: dict[str, Any]) -> dict[str, Any]:
+    """Open Library API yanıtını (kitap / ders kitabı / monografi) standart şemaya dönüştürür."""
+    real_title = (item.get("title") or "").strip()
+    authors_list: list[str] = []
+    for name in item.get("author_name") or []:
+        if name and str(name).strip():
+            authors_list.append(str(name).strip().split()[-1])
+
+    year = item.get("first_publish_year")
+    publishers = item.get("publisher") or []
+    journal = publishers[0] if publishers else "Open Library Book"
+    key = item.get("key") or ""
+    url = f"https://openlibrary.org{key}" if key else None
+
+    return {
+        "source_api": "Open Library (Kitap)",
+        "title": real_title,
+        "authors": authors_list,
+        "year": int(year) if year else None,
+        "pages": None,
+        "doi": None,
+        "journal": journal,
+        "abstract": "",
+        "url": url,
+    }
+
+
+def _standardize_pubmed_item(pmid: str, item: dict[str, Any]) -> dict[str, Any]:
+    """PubMed ESummary yanıtını standart şemaya dönüştürür."""
+    real_title = (item.get("title") or "").strip().rstrip(".")
+    authors_list: list[str] = []
+    for auth in item.get("authors") or []:
+        name = (auth.get("name") or "").strip()
+        if name:
+            authors_list.append(name.split()[0])
+
+    pubdate = str(item.get("pubdate") or "")
+    m_year = re.search(r'(19|20)\d{2}', pubdate)
+    year = int(m_year.group(0)) if m_year else None
+
+    doi = None
+    for aid in item.get("articleids") or []:
+        if (aid.get("idtype") or "").lower() == "doi" and aid.get("value"):
+            doi = aid["value"].strip()
+            break
+
+    return {
+        "source_api": "PubMed (NCBI)",
+        "title": real_title,
+        "authors": authors_list,
+        "year": year,
+        "pages": item.get("pages") or None,
+        "doi": doi,
+        "journal": item.get("fulljournalname") or item.get("source") or "",
+        "abstract": "",
+        "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+    }
+
+
+def _standardize_openaire_item(result_node: dict[str, Any]) -> dict[str, Any] | None:
+    """OpenAIRE Graph API (Avrupa + Türkiye açık arşivleri ve tezler) yanıtını dönüştürür."""
+    entity = (((result_node.get("metadata") or {}).get("oaf:entity") or {}).get("oaf:result")) or {}
+    if not entity:
+        return None
+
+    title_obj = entity.get("title")
+    real_title = ""
+    if isinstance(title_obj, list) and title_obj:
+        real_title = (title_obj[0].get("$") if isinstance(title_obj[0], dict) else str(title_obj[0])) or ""
+    elif isinstance(title_obj, dict):
+        real_title = title_obj.get("$") or ""
+    elif isinstance(title_obj, str):
+        real_title = title_obj
+    real_title = real_title.strip()
+    if not real_title:
+        return None
+
+    authors_list: list[str] = []
+    creators = entity.get("creator") or []
+    if isinstance(creators, dict):
+        creators = [creators]
+    for c in creators:
+        c_name = (c.get("$") if isinstance(c, dict) else str(c)) or ""
+        c_name = c_name.strip()
+        if c_name:
+            surname = c_name.split(",")[0].strip() if "," in c_name else c_name.split()[-1]
+            if surname:
+                authors_list.append(surname)
+
+    date_obj = entity.get("dateofacceptance") or {}
+    date_str = date_obj.get("$", "") if isinstance(date_obj, dict) else str(date_obj)
+    m_year = re.search(r'(19|20)\d{2}', date_str)
+    year = int(m_year.group(0)) if m_year else None
+
+    doi = None
+    pids = entity.get("pid") or []
+    if isinstance(pids, dict):
+        pids = [pids]
+    for p in pids:
+        if isinstance(p, dict) and (p.get("@classid") or "").lower() == "doi" and p.get("$"):
+            doi = p["$"].strip()
+            break
+
+    journal_obj = entity.get("journal") or {}
+    journal = (journal_obj.get("$") if isinstance(journal_obj, dict) else str(journal_obj)) or ""
+
+    return {
+        "source_api": "OpenAIRE (Açık Bilim)",
+        "title": real_title,
+        "authors": authors_list,
+        "year": year,
+        "pages": None,
+        "doi": doi,
+        "journal": journal.strip(),
+        "abstract": "",
+        "url": f"https://doi.org/{doi}" if doi else None,
+    }
+
+
+def _standardize_hal_item(item: dict[str, Any]) -> dict[str, Any]:
+    """HAL (Uluslararası Açık Arşiv) API yanıtını standart şemaya dönüştürür."""
+    titles = item.get("title_s") or []
+    real_title = (titles[0] if isinstance(titles, list) and titles else str(titles or "")).strip()
+
+    authors_list: list[str] = []
+    for name in item.get("authFullName_s") or []:
+        if name and str(name).strip():
+            authors_list.append(str(name).strip().split()[-1])
+
+    year_raw = item.get("producedDateY_i")
+    year = int(year_raw) if year_raw else None
+
+    return {
+        "source_api": "HAL (Open Archive)",
+        "title": real_title,
+        "authors": authors_list,
+        "year": year,
+        "pages": None,
+        "doi": item.get("doiId_s") or None,
+        "journal": item.get("journalTitle_s") or item.get("conferenceTitle_s") or "HAL Open Archive",
+        "abstract": "",
+        "url": item.get("uri_s") or None,
+    }
+
+
+async def _search_doaj(client: httpx.AsyncClient, clean_title: str) -> list[dict[str, Any]]:
+    """DOAJ açık erişim hakemli dergi araması (İngilizce + Türkçe dahil çok dilli)."""
+    encoded = quote(clean_title, safe="")
+    st, data = await _get_json_with_retry(
+        client,
+        f"https://doaj.org/api/search/articles/{encoded}",
+        params={"pageSize": 3},
+    )
+    res = []
+    if st == 200:
+        for it in data.get("results") or []:
+            std = _standardize_doaj_item(it)
+            if std.get("title"):
+                res.append(std)
+    return res
+
+
+async def _search_openlibrary(client: httpx.AsyncClient, clean_title: str, first_author: str | None) -> list[dict[str, Any]]:
+    """Open Library küresel kitap ve ders kitabı araması (İngilizce + Türkçe)."""
+    params: dict[str, Any] = {"title": clean_title, "limit": 3}
+    if first_author:
+        params["author"] = first_author
+    st, data = await _get_json_with_retry(client, "https://openlibrary.org/search.json", params=params)
+    res = []
+    if st == 200:
+        for it in data.get("docs") or []:
+            std = _standardize_openlibrary_item(it)
+            if std.get("title"):
+                res.append(std)
+    return res
+
+
+async def _search_pubmed(client: httpx.AsyncClient, clean_title: str) -> list[dict[str, Any]]:
+    """PubMed (NCBI E-Utilities) biyomedikal ve sağlık bilimleri araması."""
+    st, data = await _get_json_with_retry(
+        client,
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+        params={"db": "pubmed", "term": f"{clean_title}[Title]", "retmode": "json", "retmax": 3},
+    )
+    if st != 200:
+        return []
+    id_list = (data.get("esearchresult") or {}).get("idlist") or []
+    if not id_list:
+        return []
+
+    st2, sum_data = await _get_json_with_retry(
+        client,
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
+        params={"db": "pubmed", "id": ",".join(id_list), "retmode": "json"},
+    )
+    res = []
+    if st2 == 200:
+        result_map = sum_data.get("result") or {}
+        for pmid in id_list:
+            item = result_map.get(pmid)
+            if isinstance(item, dict):
+                std = _standardize_pubmed_item(pmid, item)
+                if std.get("title"):
+                    res.append(std)
+    return res
+
+
+async def _search_openaire(client: httpx.AsyncClient, clean_title: str) -> list[dict[str, Any]]:
+    """OpenAIRE Graph API (Avrupa + Türkiye açık erişim yayınları ve tezleri)."""
+    st, data = await _get_json_with_retry(
+        client,
+        "https://api.openaire.eu/search/publications",
+        params={"title": clean_title, "format": "json", "size": 3},
+    )
+    res = []
+    if st == 200:
+        results = (((data.get("response") or {}).get("results") or {}).get("result")) or []
+        if isinstance(results, dict):
+            results = [results]
+        for node in results:
+            std = _standardize_openaire_item(node)
+            if std:
+                res.append(std)
+    return res
+
+
+async def _search_hal(client: httpx.AsyncClient, clean_title: str) -> list[dict[str, Any]]:
+    """HAL uluslararası açık bilim, konferans ve tez arşivi araması."""
+    st, data = await _get_json_with_retry(
+        client,
+        "https://api.archives-ouvertes.fr/search/",
+        params={
+            "q": f'title_t:("{clean_title}")',
+            "rows": 3,
+            "wt": "json",
+            "fl": "title_s,authFullName_s,producedDateY_i,doiId_s,journalTitle_s,conferenceTitle_s,uri_s",
+        },
+    )
+    res = []
+    if st == 200:
+        docs = (data.get("response") or {}).get("docs") or []
+        for it in docs:
+            std = _standardize_hal_item(it)
+            if std.get("title"):
+                res.append(std)
+    return res
+
+
 async def search_by_title_and_author(title: str, first_author: str | None = None, year: int | None = None) -> list[dict[str, Any]]:
     """
     Katman 2: DOI'si olmayan tüm hakemli makaleleri, konferans bildirilerini ve kitapları
@@ -673,11 +967,16 @@ async def search_by_title_and_author(title: str, first_author: str | None = None
             default=0
         )
 
-        # 2. Aşama: Eğer güçlü bir eşleşme (%75+) bulunamadıysa Semantic Scholar ve arXiv'i devreye sok
+        # 2. Aşama: Eğer güçlü bir eşleşme (%75+) bulunamadıysa 7 ek küresel/çok dilli veri tabanını paralel devreye sok
         if best_sim_so_far < 75:
             deep_tasks = [
                 _search_semantic_scholar(client, clean_title, first_author),
                 _search_arxiv(client, clean_title),
+                _search_doaj(client, clean_title),
+                _search_openlibrary(client, clean_title, first_author),
+                _search_pubmed(client, clean_title),
+                _search_openaire(client, clean_title),
+                _search_hal(client, clean_title),
             ]
             deep_results = await asyncio.gather(*deep_tasks, return_exceptions=True)
             for r in deep_results:
@@ -993,8 +1292,8 @@ async def verify_reference_with_crossref(
             "extracted_title_searched": extracted_title,
             "searched_author": first_author,
             "message": (
-                "Kaynakta DOI yok. 7 küresel akademik veri tabanında (Crossref, OpenAlex, DBLP, Europe PMC, "
-                "Semantic Scholar, arXiv, DataCite) yapılan başlık ve yazar taramasında eşleşen bir hakemli yayın bulunamadı."
+                "Kaynakta DOI yok. 12 küresel ve çok dilli akademik veri tabanında (Crossref, OpenAlex, DBLP, Europe PMC, "
+                "Semantic Scholar, arXiv, DataCite, DOAJ, Open Library, PubMed, OpenAIRE, HAL) yapılan başlık ve yazar taramasında eşleşen bir hakemli yayın bulunamadı."
             )
         }
 
