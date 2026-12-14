@@ -1,6 +1,7 @@
 from fastapi import FastAPI, UploadFile, File, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel, Field
 import io
 import re
 import asyncio
@@ -16,6 +17,7 @@ try:
         extract_citations,
         extract_apa_citations,
         parse_document_sections,
+        parse_bibliography_line,
         verify_in_text_mentions,
     )
     from app.services.crossref_service import (
@@ -30,6 +32,7 @@ except ImportError:
         extract_citations,
         extract_apa_citations,
         parse_document_sections,
+        parse_bibliography_line,
         verify_in_text_mentions,
     )
     from crossref_service import (
@@ -44,20 +47,19 @@ API_HEADERS = {
 
 app = FastAPI(
     title="Akademik Kaynakça Doğrulama ve Metin İçi Atıf Tutarlılığı Sistemi",
-    version="2.0.0",
+    version="2.1.0",
     description=(
         "Hem numaralı ([1]) hem APA (Yazar, Yıl) atıfları yakalayan, "
         "DOI'siz hakemli dergi yayınlarını 7 Küresel Akademik Veri Tabanı "
         "(Crossref, OpenAlex, DBLP Computer Science, Europe PMC, arXiv, DataCite, Semantic Scholar) "
-        "üzerinden Başlık + Yazar + Yıl ile doğrulayan ve metin içi doğru bahsedilmeyi denetleyen API."
+        "üzerinden Başlık + Yazar + Yıl ile doğrulayan, tekil APA/IEEE künye doğrulama ve uydurma kaynak "
+        "tespiti yapan API."
     )
 )
 
 # ---------------------------------------------------------------------------
 # CORS VE ÖZEL AĞ ERİŞİMİ (Private Network Access) YAPILANDIRMASI
 # ---------------------------------------------------------------------------
-# allow_credentials=False olmalıdır; çünkü allow_origins=["*"] ile allow_credentials=True
-# aynı anda kullanıldığında tarayıcılar (Chrome/Edge/Firefox) CORS hatası ("Failed to fetch") verir.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -84,10 +86,6 @@ async def add_private_network_headers(request, call_next):
 
 @app.get("/")
 def root():
-    """
-    Kullanıcı tarayıcıda http://127.0.0.1:8000 açtığında doğrudan index.html arayüzünü sunar.
-    Böylece dosya protokolü (file://) kaynaklı tüm CORS engelleri tamamen ortadan kalkar.
-    """
     candidates = [
         "index.html",
         os.path.join(os.path.dirname(__file__), "index.html"),
@@ -101,7 +99,7 @@ def root():
 
     return {
         "status": "Sistem aktif",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "message": "index.html dosyasını proje dizinine koyduğunuzda bu adreste doğrudan web arayüzü açılacaktır.",
         "supported_databases": [
             "Crossref (DOI ve Bibliyografik)",
@@ -119,7 +117,7 @@ def root():
 def status_endpoint():
     return {
         "status": "Sistem aktif",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "supported_databases": [
             "Crossref",
             "OpenAlex",
@@ -188,7 +186,6 @@ async def analyze_document(
                     if not raw_text or not raw_text.strip():
                         continue
 
-                    # Üst/alt bilgi ve sayfa numarası gürültüsünü atla
                     if (y0 < page_height * 0.04 or y1 > page_height * 0.96) and len(raw_text.strip()) < 65:
                         if re.match(r'^[\d\s\-–—/]+$', raw_text.strip()) or "page" in raw_text.lower() or "sayfa" in raw_text.lower():
                             continue
@@ -203,7 +200,6 @@ async def analyze_document(
 
             pdf_doc.close()
 
-            # PDF'te Kaynakça başlığından sonraki alt satırlara bölünmüş kaynakları tek satırda birleştir
             bib_indices = [
                 i for i, p in enumerate(raw_paragraphs)
                 if len(p) <= 45
@@ -272,15 +268,11 @@ async def analyze_document(
                 detail="Belgeden metin okunamadı. PDF dosyası taranmış görüntü (OCR'sız) olabilir."
             )
 
-        # 2. Ana Metin ve Kaynakça bölümlerini ayrıştır
         body_text, bib_entries, duplicate_refs = parse_document_sections(paragraphs)
-
-        # 3. Metin içi numaralı ([1]) ve APA ((Yazar, Yıl)) atıfları + doğru bahsedilme kontrolünü çalıştır
         cited_numbers = extract_citations(body_text)
         apa_citations = extract_apa_citations(body_text)
         mention_analysis = verify_in_text_mentions(body_text, bib_entries)
 
-        # Hem numaralı hem APA üzerinden eşleşen tüm kaynakça ID'leri
         all_cited_bib_ids = cited_numbers.union(mention_analysis["matched_bib_ids_via_apa"])
         bib_keys = set(bib_entries.keys())
 
@@ -288,7 +280,6 @@ async def analyze_document(
         missing_apa_in_bib = mention_analysis["unmatched_apa_citations"]
         unused_in_text = sorted(list(bib_keys - all_cited_bib_ids))
 
-        # Her kaynak için metin içinde geçtiği cümleleri grupla
         contexts_by_ref: dict[int, list[str]] = {}
         for ctx in mention_analysis["citation_contexts"]:
             r_id = ctx.get("ref_number")
@@ -296,7 +287,6 @@ async def analyze_document(
             if r_id and sent:
                 contexts_by_ref.setdefault(r_id, []).append(sent)
 
-        # 4. Asenkron (Eşzamanlı) Çoklu API Doğrulaması (7 Akademik Veri Tabanı)
         tasks = [
             verify_reference_with_crossref(
                 ref_info=info,
@@ -438,6 +428,303 @@ async def search_articles_by_name(
 
 
 # ---------------------------------------------------------------------------
+# APA / IEEE KÜNYE DOĞRULAMA, UYDURMA KAYNAK VE HATA KONTROLÜ ENDPOINTİ
+# ---------------------------------------------------------------------------
+
+class CitationVerifyRequest(BaseModel):
+    citation_text: str = Field(..., min_length=12, description="Doğrulanacak APA veya IEEE künye metni")
+    format_hint: str = Field("AUTO", description="AUTO, APA veya IEEE")
+    similarity_threshold: int = Field(80, ge=50, le=100, description="Başlık benzerlik eşiği (%)")
+
+
+def _detect_citation_format(raw_text: str) -> str:
+    text = raw_text.strip()
+    has_apa_year = bool(re.search(r'\(\s*(?:19|20)\d{2}[a-z]?\s*\)', text))
+    has_ieee_prefix = bool(re.match(r'^\[\d+\]\s+', text))
+    has_quoted_title = bool(re.search(r'["“”«»][^"“”«»]{6,250}["“”«»]', text))
+
+    if has_ieee_prefix or (has_quoted_title and not has_apa_year):
+        return "IEEE"
+    if has_apa_year:
+        return "APA"
+    return "GENEL"
+
+
+def _check_format_rules(raw_text: str, requested_format: str, detected_format: str) -> list[str]:
+    warnings: list[str] = []
+    text = raw_text.strip()
+    target = requested_format.upper() if requested_format.upper() in ("APA", "IEEE") else detected_format
+
+    if target == "APA":
+        if not re.search(r'\(\s*(?:19|20)\d{2}[a-z]?\s*\)', text):
+            warnings.append("APA biçiminde yayın yılı parantez içinde yazılmalıdır; örn: (2024).")
+        if re.match(r'^\[\d+\]\s+', text):
+            warnings.append("APA kaynakçasında satır başında köşeli parantezli numara ([1]) kullanılmaz.")
+    elif target == "IEEE":
+        if not re.search(r'["“”«»][^"“”«»]{6,250}["“”«»]', text):
+            warnings.append("IEEE biçiminde makale başlığı genellikle çift tırnak (\"...\") içinde yazılır.")
+        if not re.search(r'\b(?:19|20)\d{2}\b', text):
+            warnings.append("IEEE künyesinde yayın yılı tespit edilemedi.")
+
+    return warnings
+
+
+def _format_suggested_citations(ver_res: dict) -> tuple[str | None, str | None]:
+    real_title = ver_res.get("real_title")
+    if not real_title:
+        return None, None
+
+    authors = ver_res.get("real_authors") or []
+    year = ver_res.get("year")
+    journal = ver_res.get("journal_or_venue") or ""
+    pages = ver_res.get("real_pages") or ""
+    doi = ver_res.get("discovered_doi") or ""
+
+    # Önerilen APA Künyesi
+    if len(authors) == 0:
+        apa_authors = "Yazar Bilinmiyor"
+    elif len(authors) == 1:
+        apa_authors = f"{authors[0]}."
+    elif len(authors) <= 5:
+        apa_authors = ", ".join(authors[:-1]) + f", & {authors[-1]}."
+    else:
+        apa_authors = ", ".join(authors[:3]) + ", et al."
+
+    apa_parts = [apa_authors, f"({year})." if year else "(t.y.).", f"{real_title}."]
+    if journal:
+        apa_parts.append(f"{journal}{', ' + pages if pages else ''}.")
+    if doi:
+        apa_parts.append(f"https://doi.org/{doi}")
+    suggested_apa = " ".join(p for p in apa_parts if p)
+
+    # Önerilen IEEE Künyesi
+    if len(authors) == 0:
+        ieee_authors = "Yazar Bilinmiyor"
+    elif len(authors) <= 3:
+        ieee_authors = ", ".join(authors)
+    else:
+        ieee_authors = f"{authors[0]} et al."
+
+    ieee_parts = [f"[1] {ieee_authors},", f"\"{real_title},\""]
+    if journal:
+        ieee_parts.append(f"{journal},")
+    if pages:
+        ieee_parts.append(f"pp. {pages},")
+    if year:
+        ieee_parts.append(f"{year}.")
+    if doi:
+        ieee_parts.append(f"doi: {doi}.")
+    suggested_ieee = " ".join(p for p in ieee_parts if p)
+
+    return suggested_apa, suggested_ieee
+
+
+@app.post("/verify-citation")
+async def verify_single_citation(payload: CitationVerifyRequest):
+    start_time = time.time()
+    raw_text = payload.citation_text.strip()
+    format_hint = (payload.format_hint or "AUTO").upper()
+
+    parsed = parse_bibliography_line(raw_text, auto_index=1)
+    if not parsed:
+        raise HTTPException(
+            status_code=400,
+            detail="Künye ayrıştırılamadı. Lütfen en az 12 karakterlik geçerli bir APA veya IEEE kaynakça satırı girin."
+        )
+
+    detected_format = _detect_citation_format(raw_text)
+    format_warnings = _check_format_rules(raw_text, format_hint, detected_format)
+
+    ver_res = await verify_reference_with_crossref(
+        ref_info=parsed,
+        similarity_threshold=payload.similarity_threshold,
+        context_sentences=[]
+    )
+
+    status = ver_res.get("status", "UNKNOWN")
+
+    # 1. Net "Kaynak Uydurma mı?" (Halüsinasyon / Sahte Kaynak) Hükmü
+    if status in ("VERIFIED", "VERIFIED_BY_TITLE_AUTHOR"):
+        verdict = {
+            "code": "GERCEK_KAYNAK",
+            "is_fabricated": False,
+            "label": "✓ Gerçek Kaynak — Künye Doğrulandı",
+            "summary": "Bu kaynak akademik veri tabanlarında doğrulandı; başlık, yazar ve yıl bilgileri tutarlı görünüyor."
+        }
+    elif status in ("METADATA_MISMATCH", "TITLE_MISMATCH_WARNING", "INVALID_DOI_BUT_PAPER_EXISTS"):
+        verdict = {
+            "code": "GERCEK_AMA_KUNYE_HATALI",
+            "is_fabricated": False,
+            "label": "⚠ Eser Gerçek Ancak Künyede Hatalı Bilgiler Var",
+            "summary": "Makale akademik veri tabanlarında mevcut, fakat künyede yazılan bazı bilgiler (yazar, yıl, başlık, sayfa veya DOI) gerçek kayıtla uyuşmuyor."
+        }
+    elif status == "WEB_OR_DOCUMENTATION_SOURCE":
+        verdict = {
+            "code": "WEB_KAYNAGI",
+            "is_fabricated": False,
+            "label": "ℹ Web / Dokümantasyon Kaynağı",
+            "summary": "Bu kayıt hakemli dergi/DOI kaydı değil, URL içeren web veya teknik dokümantasyon kaynağı olarak sınıflandırıldı."
+        }
+    else:
+        verdict = {
+            "code": "SUPHELI_VEYA_UYDURMA",
+            "is_fabricated": True,
+            "label": "✕ Kaynak Bulunamadı — Muhtemel Uydurma (Halüsinasyon) Kaynak",
+            "summary": "7 küresel akademik veri tabanında (Crossref, OpenAlex, DBLP, Europe PMC, Semantic Scholar, arXiv, DataCite) eşleşen bir yayın bulunamadı."
+        }
+
+    # 2. Alan Bazlı Künye Hata Karşılaştırma Tablosu
+    field_comparisons = []
+    has_real_record = bool(ver_res.get("real_title"))
+
+    # Başlık
+    claimed_title = parsed.get("extracted_title") or raw_text
+    real_title = ver_res.get("real_title")
+    title_sim = ver_res.get("title_similarity_percent")
+    if has_real_record:
+        title_ok = (title_sim is not None and title_sim >= payload.similarity_threshold)
+        field_comparisons.append({
+            "field": "Başlık",
+            "claimed": claimed_title,
+            "actual": real_title,
+            "status": "DOGRU" if title_ok else "HATALI",
+            "detail": f"Benzerlik: %{title_sim}" if title_sim is not None else "-"
+        })
+    else:
+        field_comparisons.append({
+            "field": "Başlık",
+            "claimed": claimed_title,
+            "actual": "Bulunamadı",
+            "status": "BULUNAMADI",
+            "detail": "Veri tabanlarında eşleşen başlık yok"
+        })
+
+    # Yazar(lar)
+    claimed_authors = ", ".join(parsed.get("authors") or []) or "Belirtilmemiş"
+    real_authors = ", ".join(ver_res.get("real_authors") or []) if has_real_record else "Bulunamadı"
+    author_check = str(ver_res.get("author_check") or "")
+    if not has_real_record:
+        auth_state = "BULUNAMADI"
+    elif author_check == "DOĞRU":
+        auth_state = "DOGRU"
+    elif "KISMİ" in author_check or "YOK" in author_check:
+        auth_state = "UYARI"
+    else:
+        auth_state = "HATALI"
+    field_comparisons.append({
+        "field": "Yazar(lar)",
+        "claimed": claimed_authors,
+        "actual": real_authors or "API verisi yok",
+        "status": auth_state,
+        "detail": author_check or "-"
+    })
+
+    # Yayın Yılı
+    claimed_year = str(parsed.get("year")) if parsed.get("year") else "Belirtilmemiş"
+    real_year = str(ver_res.get("year")) if ver_res.get("year") else ("Belirtilmemiş" if has_real_record else "Bulunamadı")
+    year_check = str(ver_res.get("year_check") or "")
+    if not has_real_record:
+        year_state = "BULUNAMADI"
+    elif year_check == "DOĞRU":
+        year_state = "DOGRU"
+    elif "KABUL_EDİLEBİLİR" in year_check or "BELİRTİLMEMİŞ" in year_check:
+        year_state = "UYARI"
+    else:
+        year_state = "HATALI"
+    field_comparisons.append({
+        "field": "Yayın Yılı",
+        "claimed": claimed_year,
+        "actual": real_year,
+        "status": year_state,
+        "detail": year_check or "-"
+    })
+
+    # DOI
+    claimed_doi = parsed.get("doi")
+    real_doi = ver_res.get("discovered_doi")
+    if status == "INVALID_DOI_BUT_PAPER_EXISTS":
+        doi_state = "HATALI"
+        doi_detail = f"Künyedeki DOI geçersiz! Gerçek DOI: {real_doi or 'Yok'}"
+    elif claimed_doi and real_doi:
+        if claimed_doi.strip().lower() == real_doi.strip().lower():
+            doi_state = "DOGRU"
+            doi_detail = "DOI eşleşiyor"
+        else:
+            doi_state = "HATALI"
+            doi_detail = "Künyedeki DOI gerçek kayıtla uyuşmuyor"
+    elif claimed_doi and not has_real_record:
+        doi_state = "HATALI"
+        doi_detail = "Yazılan DOI hiçbir akademik dizinde bulunamadı"
+    elif not claimed_doi and real_doi:
+        doi_state = "UYARI"
+        doi_detail = "Künyede DOI yazılmamış; gerçek DOI bulundu"
+    else:
+        doi_state = "UYARI" if has_real_record else "BULUNAMADI"
+        doi_detail = "DOI bilgisi mevcut değil"
+
+    field_comparisons.append({
+        "field": "DOI",
+        "claimed": claimed_doi or "Belirtilmemiş",
+        "actual": real_doi or ("Yok" if has_real_record else "Bulunamadı"),
+        "status": doi_state,
+        "detail": doi_detail
+    })
+
+    # Sayfa Aralığı (yalnızca künyede veya gerçek kayıtta varsa göster)
+    claimed_pages = parsed.get("claimed_pages")
+    real_pages = ver_res.get("real_pages")
+    page_check = str(ver_res.get("page_check") or "")
+    if claimed_pages or real_pages:
+        if not has_real_record:
+            page_state = "BULUNAMADI"
+        elif page_check == "DOĞRU":
+            page_state = "DOGRU"
+        elif "HATALI" in page_check:
+            page_state = "HATALI"
+        else:
+            page_state = "UYARI"
+        field_comparisons.append({
+            "field": "Sayfa Aralığı",
+            "claimed": claimed_pages or "Belirtilmemiş",
+            "actual": real_pages or "API verisi yok",
+            "status": page_state,
+            "detail": page_check or "-"
+        })
+
+    # Dergi / Konferans
+    if ver_res.get("journal_or_venue"):
+        field_comparisons.append({
+            "field": "Dergi / Konferans",
+            "claimed": "Künye metninde kontrol edildi",
+            "actual": ver_res.get("journal_or_venue"),
+            "status": "DOGRU",
+            "detail": f"Kaynak Veri Tabanı: {ver_res.get('source_database', '-')}"
+        })
+
+    suggested_apa, suggested_ieee = _format_suggested_citations(ver_res)
+
+    return {
+        "processing_time_seconds": round(time.time() - start_time, 2),
+        "requested_format": format_hint,
+        "detected_format": detected_format,
+        "format_warnings": format_warnings,
+        "parsed_citation": {
+            "authors": parsed.get("authors", []),
+            "year": parsed.get("year"),
+            "title": parsed.get("extracted_title"),
+            "doi": parsed.get("doi"),
+            "pages": parsed.get("claimed_pages"),
+            "url": parsed.get("url")
+        },
+        "authenticity_verdict": verdict,
+        "field_comparisons": field_comparisons,
+        "suggested_apa": suggested_apa,
+        "suggested_ieee": suggested_ieee,
+        "verification": ver_res
+    }
+
+
+# ---------------------------------------------------------------------------
 # BULUNAN MAKALENİN KAYNAKÇASINI ÇEKİP TEK TEK DOĞRULAMA ENDPOINTİ
 # ---------------------------------------------------------------------------
 
@@ -451,17 +738,13 @@ def _parse_year_safe(value) -> int | None:
 async def _fetch_article_references(
     doi: str | None,
     title: str | None,
-    max_refs: int = 25
+    max_refs: int = 12
 ) -> tuple[str, list[dict]]:
-    """
-    Seçilen makalenin kaynakça listesini sırasıyla Crossref, OpenAlex ve Semantic Scholar
-    üzerinden çeker ve verify_reference_with_crossref uyumlu formata dönüştürür.
-    """
     clean_doi = re.sub(r'^https?://(?:dx\.)?doi\.org/', '', (doi or '').strip(), flags=re.IGNORECASE)
     extracted_refs: list[dict] = []
 
     async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
-        # 1. Crossref üzerinden kaynakça çekme (en zengin yapısal kaynakça listesi)
+        # 1. Crossref
         if clean_doi:
             try:
                 resp = await client.get(f"https://api.crossref.org/works/{clean_doi}", headers=API_HEADERS)
@@ -500,7 +783,7 @@ async def _fetch_article_references(
             except Exception:
                 pass
 
-        # 2. OpenAlex üzerinden kaynakça (referenced_works) çekme
+        # 2. OpenAlex
         try:
             work_data = None
             if clean_doi:
@@ -559,7 +842,7 @@ async def _fetch_article_references(
         except Exception:
             pass
 
-        # 3. Semantic Scholar üzerinden kaynakça çekme (yedek)
+        # 3. Semantic Scholar
         if clean_doi:
             try:
                 s2_resp = await client.get(
@@ -596,11 +879,29 @@ async def _fetch_article_references(
     return "Yok", []
 
 
+async def _verify_with_timeout(ref_info: dict, similarity_threshold: int, timeout_sec: float = 15.0) -> dict:
+    try:
+        return await asyncio.wait_for(
+            verify_reference_with_crossref(
+                ref_info=ref_info,
+                similarity_threshold=similarity_threshold,
+                context_sentences=[]
+            ),
+            timeout=timeout_sec
+        )
+    except asyncio.TimeoutError:
+        return {
+            "status": "TIMEOUT_OR_ERROR",
+            "verification_method": "TIMEOUT",
+            "message": "Harici akademik veri tabanı yanıt süresi aşıldı."
+        }
+
+
 @app.get("/analyze-article")
 async def analyze_article_references(
     doi: str | None = Query(None, description="İncelenecek makalenin DOI numarası"),
     title: str | None = Query(None, description="İncelenecek makalenin başlığı"),
-    max_refs: int = Query(25, ge=5, le=50, description="Taranacak maksimum kaynak sayısı"),
+    max_refs: int = Query(12, ge=3, le=30, description="Taranacak maksimum kaynak sayısı"),
     similarity_threshold: int = Query(80, ge=50, le=100, description="Başlık benzerlik eşiği (%)")
 ):
     if not doi and not title:
@@ -620,11 +921,7 @@ async def analyze_article_references(
             )
 
         tasks = [
-            verify_reference_with_crossref(
-                ref_info=info,
-                similarity_threshold=similarity_threshold,
-                context_sentences=[]
-            )
+            _verify_with_timeout(info, similarity_threshold=similarity_threshold, timeout_sec=15.0)
             for info in refs_list
         ]
         verification_results = await asyncio.gather(*tasks)
