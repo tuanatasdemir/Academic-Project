@@ -1,4 +1,5 @@
 import asyncio
+import os
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -77,11 +78,37 @@ def compute_title_similarity(title_a: str, title_b: str) -> int:
 # ---------------------------------------------------------------------------
 
 METADATA_CACHE: dict[str, dict[str, Any]] = {}
-RATE_LIMIT_SEMAPHORE = asyncio.Semaphore(6)
+RATE_LIMIT_SEMAPHORE = asyncio.Semaphore(10)
+OPENALEX_API_KEY = os.getenv("OPENALEX_API_KEY", "").strip()
 
 DEFAULT_HEADERS = {
     "User-Agent": "AcademicCitationVerifier/2.0 (mailto:tuana@nku.edu.tr; Tekirdag Namik Kemal University - Computer Engineering)"
 }
+
+_SHARED_CLIENT: httpx.AsyncClient | None = None
+
+
+def get_shared_client() -> httpx.AsyncClient:
+    """
+    Uygulama boyunca tek bir paylaşımlı httpx.AsyncClient (connection pooling + keep-alive) döndürür.
+    Her kaynak sorgusunda yeniden TCP/TLS el sıkışması yapılmasını önleyerek doğruluğu bozmadan hız kazandırır.
+    """
+    global _SHARED_CLIENT
+    if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
+        _SHARED_CLIENT = httpx.AsyncClient(
+            timeout=httpx.Timeout(8.5, connect=4.0),
+            follow_redirects=True,
+            limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
+            headers=DEFAULT_HEADERS,
+        )
+    return _SHARED_CLIENT
+
+
+def _with_openalex_key(params: dict[str, Any] | None = None) -> dict[str, Any]:
+    out = dict(params or {})
+    if OPENALEX_API_KEY:
+        out["api_key"] = OPENALEX_API_KEY
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -413,44 +440,107 @@ async def _get_text_with_retry(client: httpx.AsyncClient, url: str, params: dict
 # 5. KATMAN 1: ÇOK KAYNAKLI DOI DOĞRULAMA (Crossref + DataCite + OpenAlex + Europe PMC)
 # ---------------------------------------------------------------------------
 
+async def prefetch_dois_batch(dois: list[str]) -> int:
+    """
+    Belgedeki tüm DOI'leri OpenAlex üzerinden 50'şerli toplu (batch) isteklerle önceden çekip
+    METADATA_CACHE'e doldurur. Yalnızca başlık, yazar ve yıl bilgisi eksiksiz kayıtları önbelleğe alır;
+    eksik veya bulunamayan DOI'ler normal Crossref/DataCite/Europe PMC zincirinden doğrulanmaya devam eder.
+    """
+    unique_dois = []
+    seen = set()
+    for raw_doi in dois:
+        if not raw_doi:
+            continue
+        clean = re.sub(r'^https?://(?:dx\.)?doi\.org/', '', raw_doi.strip(), flags=re.IGNORECASE).strip()
+        key = clean.lower()
+        if clean and key not in seen and f"doi:{key}" not in METADATA_CACHE:
+            seen.add(key)
+            unique_dois.append(clean)
+
+    if len(unique_dois) < 2:
+        return 0
+
+    client = get_shared_client()
+    cached_count = 0
+
+    async def _fetch_chunk(chunk: list[str]) -> int:
+        nonlocal cached_count
+        doi_filter = "|".join(f"https://doi.org/{d}" for d in chunk)
+        params = _with_openalex_key({"filter": f"doi:{doi_filter}", "per-page": len(chunk)})
+        st, data = await _get_json_with_retry(client, "https://api.openalex.org/works", params=params)
+        added = 0
+        if st == 200:
+            for item in data.get("results") or []:
+                std = _standardize_openalex_item(item)
+                std_doi = (std.get("doi") or "").strip().lower()
+                # Doğruluğu korumak için yalnızca başlık, yazar ve yıl bilgisi tam olanları önbelleğe yaz
+                if std_doi and std.get("title") and std.get("authors") and std.get("year"):
+                    METADATA_CACHE[f"doi:{std_doi}"] = std
+                    added += 1
+        return added
+
+    chunks = [unique_dois[i:i + 50] for i in range(0, len(unique_dois), 50)]
+    results = await asyncio.gather(*(_fetch_chunk(c) for c in chunks), return_exceptions=True)
+    for r in results:
+        if isinstance(r, int):
+            cached_count += r
+    return cached_count
+
+
 async def fetch_by_doi_multi_source(doi: str) -> tuple[int, dict[str, Any]]:
     """
-    Verilen DOI'yi sırasıyla Crossref, DataCite, OpenAlex ve Europe PMC üzerinde arar.
-    Böylece DataCite veya tıp/biyoloji/mühendislik dizinli yayınlar yanlışlıkla 'Sahte DOI' sayılmaz.
+    Verilen DOI'yi 2 paralel aşamada (1: Crossref + OpenAlex, 2: DataCite + Europe PMC) arar.
+    Crossref önceliğini korurken bekleme süresini yarıya indirir.
     """
     cache_key = f"doi:{doi.lower()}"
     if cache_key in METADATA_CACHE:
         return 200, METADATA_CACHE[cache_key]
 
     async with RATE_LIMIT_SEMAPHORE:
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
-            # 1. Crossref
-            status, data = await _get_json_with_retry(client, f"https://api.crossref.org/works/{doi}")
-            if status == 200 and data.get("message"):
-                std = _standardize_crossref_item(data["message"])
+        client = get_shared_client()
+
+        # 1. Aşama: Crossref ve OpenAlex paralel sorgulanır (Crossref öncelikli)
+        cr_res, oa_res = await asyncio.gather(
+            _get_json_with_retry(client, f"https://api.crossref.org/works/{doi}"),
+            _get_json_with_retry(client, f"https://api.openalex.org/works/https://doi.org/{doi}", params=_with_openalex_key()),
+            return_exceptions=True,
+        )
+
+        status = 404
+        if isinstance(cr_res, tuple):
+            status, cr_data = cr_res
+            if status == 200 and cr_data.get("message"):
+                std = _standardize_crossref_item(cr_data["message"])
                 METADATA_CACHE[cache_key] = std
                 return 200, std
 
-            # 2. DataCite
-            dc_status, dc_data = await _get_json_with_retry(client, f"https://api.datacite.org/dois/{doi}")
-            if dc_status == 200 and dc_data.get("data"):
-                std = _standardize_datacite_item(dc_data["data"])
-                METADATA_CACHE[cache_key] = std
-                return 200, std
-
-            # 3. OpenAlex
-            oa_status, oa_data = await _get_json_with_retry(client, f"https://api.openalex.org/works/https://doi.org/{doi}")
+        if isinstance(oa_res, tuple):
+            oa_status, oa_data = oa_res
             if oa_status == 200 and oa_data.get("id"):
                 std = _standardize_openalex_item(oa_data)
                 METADATA_CACHE[cache_key] = std
                 return 200, std
 
-            # 4. Europe PMC
-            epmc_status, epmc_data = await _get_json_with_retry(
+        # 2. Aşama: DataCite ve Europe PMC paralel sorgulanır
+        dc_res, epmc_res = await asyncio.gather(
+            _get_json_with_retry(client, f"https://api.datacite.org/dois/{doi}"),
+            _get_json_with_retry(
                 client,
                 "https://europepmc.org/webservices/rest/search",
-                params={"query": f"DOI:\"{doi}\"", "format": "json", "pageSize": 1}
-            )
+                params={"query": f'DOI:"{doi}"', "format": "json", "pageSize": 1},
+            ),
+            return_exceptions=True,
+        )
+
+        if isinstance(dc_res, tuple):
+            dc_status, dc_data = dc_res
+            if dc_status == 200 and dc_data.get("data"):
+                std = _standardize_datacite_item(dc_data["data"])
+                METADATA_CACHE[cache_key] = std
+                return 200, std
+
+        if isinstance(epmc_res, tuple):
+            epmc_status, epmc_data = epmc_res
             if epmc_status == 200:
                 results = (epmc_data.get("resultList") or {}).get("result") or []
                 if results:
@@ -458,7 +548,7 @@ async def fetch_by_doi_multi_source(doi: str) -> tuple[int, dict[str, Any]]:
                     METADATA_CACHE[cache_key] = std
                     return 200, std
 
-            return (404 if status == 404 else status), {}
+        return (404 if status == 404 else status), {}
 
 
 # ---------------------------------------------------------------------------
@@ -479,7 +569,11 @@ async def _search_crossref(client: httpx.AsyncClient, clean_title: str, first_au
 
 
 async def _search_openalex(client: httpx.AsyncClient, clean_title: str) -> list[dict[str, Any]]:
-    st, data = await _get_json_with_retry(client, "https://api.openalex.org/works", params={"search": clean_title, "per-page": 3})
+    st, data = await _get_json_with_retry(
+        client,
+        "https://api.openalex.org/works",
+        params=_with_openalex_key({"search": clean_title, "per-page": 3})
+    )
     res = []
     if st == 200:
         for it in data.get("results") or []:
@@ -561,34 +655,34 @@ async def search_by_title_and_author(title: str, first_author: str | None = None
     candidates: list[dict[str, Any]] = []
 
     async with RATE_LIMIT_SEMAPHORE:
-        async with httpx.AsyncClient(timeout=9.0, follow_redirects=True) as client:
-            # 1. Aşama: 4 Ana Veri Tabanını Paralel Sorgula (Crossref, OpenAlex, DBLP, Europe PMC)
-            core_tasks = [
-                _search_crossref(client, clean_title, first_author),
-                _search_openalex(client, clean_title),
-                _search_dblp(client, clean_title),
-                _search_europepmc(client, clean_title),
+        client = get_shared_client()
+        # 1. Aşama: 4 Ana Veri Tabanını Paralel Sorgula (Crossref, OpenAlex, DBLP, Europe PMC)
+        core_tasks = [
+            _search_crossref(client, clean_title, first_author),
+            _search_openalex(client, clean_title),
+            _search_dblp(client, clean_title),
+            _search_europepmc(client, clean_title),
+        ]
+        core_results = await asyncio.gather(*core_tasks, return_exceptions=True)
+        for r in core_results:
+            if isinstance(r, list):
+                candidates.extend(r)
+
+        best_sim_so_far = max(
+            (compute_title_similarity(clean_title, c.get("title", "")) for c in candidates),
+            default=0
+        )
+
+        # 2. Aşama: Eğer güçlü bir eşleşme (%75+) bulunamadıysa Semantic Scholar ve arXiv'i devreye sok
+        if best_sim_so_far < 75:
+            deep_tasks = [
+                _search_semantic_scholar(client, clean_title, first_author),
+                _search_arxiv(client, clean_title),
             ]
-            core_results = await asyncio.gather(*core_tasks, return_exceptions=True)
-            for r in core_results:
+            deep_results = await asyncio.gather(*deep_tasks, return_exceptions=True)
+            for r in deep_results:
                 if isinstance(r, list):
                     candidates.extend(r)
-
-            best_sim_so_far = max(
-                (compute_title_similarity(clean_title, c.get("title", "")) for c in candidates),
-                default=0
-            )
-
-            # 2. Aşama: Eğer güçlü bir eşleşme (%75+) bulunamadıysa Semantic Scholar ve arXiv'i devreye sok
-            if best_sim_so_far < 75:
-                deep_tasks = [
-                    _search_semantic_scholar(client, clean_title, first_author),
-                    _search_arxiv(client, clean_title),
-                ]
-                deep_results = await asyncio.gather(*deep_tasks, return_exceptions=True)
-                for r in deep_results:
-                    if isinstance(r, list):
-                        candidates.extend(r)
 
     METADATA_CACHE[cache_key] = {"candidates": candidates}
     return candidates

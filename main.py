@@ -24,6 +24,8 @@ try:
         verify_reference_with_crossref,
         search_by_title_and_author,
         compute_title_similarity,
+        prefetch_dois_batch,
+        get_shared_client,
     )
 except ImportError:
     from citation_regex import (
@@ -39,6 +41,8 @@ except ImportError:
         verify_reference_with_crossref,
         search_by_title_and_author,
         compute_title_similarity,
+        prefetch_dois_batch,
+        get_shared_client,
     )
 
 API_HEADERS = {
@@ -151,127 +155,142 @@ async def analyze_document(
     try:
         contents = await file.read()
 
-        # 1. Dosya formatına göre (.pdf veya .docx) paragrafları eksiksiz oku
-        if filename_lower.endswith(".pdf"):
-            import unicodedata
-            try:
-                import fitz  # PyMuPDF
-            except ImportError:
+        # 1. Dosya okuma ve metin/atıf ayrıştırmasını arka plan iş parçacığında (non-blocking) çalıştır
+        def _parse_uploaded_document_sync(file_bytes: bytes, is_pdf: bool):
+            if is_pdf:
+                import unicodedata
+                try:
+                    import fitz  # PyMuPDF
+                except ImportError:
+                    raise RuntimeError("PYMUPDF_MISSING")
+
+                pdf_doc = fitz.open(stream=file_bytes, filetype="pdf")
+                raw_paragraphs: list[str] = []
+
+                bib_header_re = re.compile(
+                    r'^(?:(?:bölüm|section|chapter)?\s*(?:\d+|[IVXLCDM]+)[\.\-\s:]+)?'
+                    r'(kaynakça|kaynaklar|references|bibliography|works\s+cited|literatür)\s*:?\s*$',
+                    re.IGNORECASE
+                )
+                appendix_header_re = re.compile(
+                    r'^(?:(?:\d+|[A-Z])[\.\-\s:]+)?(ekler|ek\s*\d+|appendices|appendix|özgeçmiş|cv)\s*:?\s*$',
+                    re.IGNORECASE
+                )
+
+                text_flags = getattr(fitz, "TEXTFLAGS_TEXT", 0)
+                for page in pdf_doc:
+                    page_height = page.rect.height
+                    blocks = page.get_text("blocks", sort=True, flags=text_flags) if text_flags else page.get_text("blocks", sort=True)
+
+                    for b in blocks:
+                        if len(b) >= 7 and b[6] != 0:
+                            continue
+                        x0, y0, x1, y1, raw_text = b[0], b[1], b[2], b[3], b[4]
+                        if not raw_text or not raw_text.strip():
+                            continue
+
+                        if (y0 < page_height * 0.04 or y1 > page_height * 0.96) and len(raw_text.strip()) < 65:
+                            if re.match(r'^[\d\s\-–—/]+$', raw_text.strip()) or "page" in raw_text.lower() or "sayfa" in raw_text.lower():
+                                continue
+
+                        cleaned_block = unicodedata.normalize("NFKC", raw_text)
+                        cleaned_block = re.sub(r'([a-zçğıöşüA-ZÇĞİÖŞÜ])-\s*\n\s*([a-zçğıöşü])', r'\1\2', cleaned_block)
+
+                        for line in [l.strip() for l in cleaned_block.splitlines() if l.strip()]:
+                            if re.match(r'^\d{1,4}$', line):
+                                continue
+                            raw_paragraphs.append(line)
+
+                pdf_doc.close()
+
+                bib_indices = [
+                    i for i, p in enumerate(raw_paragraphs)
+                    if len(p) <= 45
+                    and not re.search(r'(\.{2,}|\t+)\s*\d+\s*$', p)
+                    and not (re.search(r'\s+\d+\s*$', p) and re.match(r'^\d+\.', p))
+                    and bib_header_re.match(p)
+                ]
+
+                if bib_indices:
+                    b_idx = bib_indices[-1]
+                    body_lines = raw_paragraphs[:b_idx + 1]
+                    after_bib_lines = raw_paragraphs[b_idx + 1:]
+
+                    numbered_start_re = re.compile(r'^(?:\[\d+\]|\d{1,3}[\.\)\-])\s+[A-ZÇĞİÖŞÜÂÎÛ"\'“]')
+                    apa_start_re = re.compile(
+                        r'^[A-ZÇĞİÖŞÜÂÎÛ][a-zçğıöşüâîûA-ZÇĞİÖŞÜ\-\']+,\s*(?:[A-ZÇĞİÖŞÜ]\.|[A-ZÇĞİÖŞÜ][a-zçğıöşü]+)'
+                    )
+                    year_parens_re = re.compile(r'\(\s*(?:19|20)\d{2}[a-z]?\s*\)')
+
+                    num_count = sum(1 for l in after_bib_lines if numbered_start_re.match(l))
+                    mostly_numbered = num_count >= max(1, len(after_bib_lines) // 6)
+
+                    merged_bib: list[str] = []
+                    tail_lines: list[str] = []
+                    in_appendix = False
+
+                    for line in after_bib_lines:
+                        if len(line) <= 45 and appendix_header_re.match(line):
+                            in_appendix = True
+                        if in_appendix:
+                            tail_lines.append(line)
+                            continue
+
+                        is_new = False
+                        if mostly_numbered:
+                            if numbered_start_re.match(line):
+                                is_new = True
+                        else:
+                            if (
+                                numbered_start_re.match(line)
+                                or apa_start_re.match(line)
+                                or (year_parens_re.search(line[:75]) and line[0].isupper())
+                            ):
+                                is_new = True
+
+                        if is_new or not merged_bib:
+                            merged_bib.append(line)
+                        else:
+                            if merged_bib[-1].endswith(("/", "-", "_")) and (
+                                "http" in merged_bib[-1].lower() or "10." in merged_bib[-1] or "doi" in merged_bib[-1].lower()
+                            ):
+                                merged_bib[-1] = f"{merged_bib[-1]}{line}"
+                            else:
+                                merged_bib[-1] = f"{merged_bib[-1]} {line}"
+
+                    paragraphs_out = body_lines + merged_bib + tail_lines
+                else:
+                    paragraphs_out = raw_paragraphs
+            else:
+                doc = docx.Document(io.BytesIO(file_bytes))
+                paragraphs_out = extract_all_paragraphs(doc)
+
+            if not paragraphs_out:
+                return None
+
+            b_text, b_entries, dup_refs = parse_document_sections(paragraphs_out)
+            c_nums = extract_citations(b_text)
+            a_cits = extract_apa_citations(b_text)
+            m_analysis = verify_in_text_mentions(b_text, b_entries)
+            return paragraphs_out, b_text, b_entries, dup_refs, c_nums, a_cits, m_analysis
+
+        try:
+            parsed_bundle = await asyncio.to_thread(_parse_uploaded_document_sync, contents, filename_lower.endswith(".pdf"))
+        except RuntimeError as rt_err:
+            if str(rt_err) == "PYMUPDF_MISSING":
                 raise HTTPException(
                     status_code=500,
                     detail="PDF analizi için PyMuPDF kurulu değil. Terminalde 'pip install pymupdf' çalıştırın."
                 )
+            raise
 
-            pdf_doc = fitz.open(stream=contents, filetype="pdf")
-            raw_paragraphs: list[str] = []
-
-            bib_header_re = re.compile(
-                r'^(?:(?:bölüm|section|chapter)?\s*(?:\d+|[IVXLCDM]+)[\.\-\s:]+)?'
-                r'(kaynakça|kaynaklar|references|bibliography|works\s+cited|literatür)\s*:?\s*$',
-                re.IGNORECASE
-            )
-            appendix_header_re = re.compile(
-                r'^(?:(?:\d+|[A-Z])[\.\-\s:]+)?(ekler|ek\s*\d+|appendices|appendix|özgeçmiş|cv)\s*:?\s*$',
-                re.IGNORECASE
-            )
-
-            for page in pdf_doc:
-                page_height = page.rect.height
-                blocks = page.get_text("blocks", sort=True)
-
-                for b in blocks:
-                    if len(b) >= 7 and b[6] != 0:
-                        continue
-                    x0, y0, x1, y1, raw_text = b[0], b[1], b[2], b[3], b[4]
-                    if not raw_text or not raw_text.strip():
-                        continue
-
-                    if (y0 < page_height * 0.04 or y1 > page_height * 0.96) and len(raw_text.strip()) < 65:
-                        if re.match(r'^[\d\s\-–—/]+$', raw_text.strip()) or "page" in raw_text.lower() or "sayfa" in raw_text.lower():
-                            continue
-
-                    cleaned_block = unicodedata.normalize("NFKC", raw_text)
-                    cleaned_block = re.sub(r'([a-zçğıöşüA-ZÇĞİÖŞÜ])-\s*\n\s*([a-zçğıöşü])', r'\1\2', cleaned_block)
-
-                    for line in [l.strip() for l in cleaned_block.splitlines() if l.strip()]:
-                        if re.match(r'^\d{1,4}$', line):
-                            continue
-                        raw_paragraphs.append(line)
-
-            pdf_doc.close()
-
-            bib_indices = [
-                i for i, p in enumerate(raw_paragraphs)
-                if len(p) <= 45
-                and not re.search(r'(\.{2,}|\t+)\s*\d+\s*$', p)
-                and not (re.search(r'\s+\d+\s*$', p) and re.match(r'^\d+\.', p))
-                and bib_header_re.match(p)
-            ]
-
-            if bib_indices:
-                b_idx = bib_indices[-1]
-                body_lines = raw_paragraphs[:b_idx + 1]
-                after_bib_lines = raw_paragraphs[b_idx + 1:]
-
-                numbered_start_re = re.compile(r'^(?:\[\d+\]|\d{1,3}[\.\)\-])\s+[A-ZÇĞİÖŞÜÂÎÛ"\'“]')
-                apa_start_re = re.compile(
-                    r'^[A-ZÇĞİÖŞÜÂÎÛ][a-zçğıöşüâîûA-ZÇĞİÖŞÜ\-\']+,\s*(?:[A-ZÇĞİÖŞÜ]\.|[A-ZÇĞİÖŞÜ][a-zçğıöşü]+)'
-                )
-                year_parens_re = re.compile(r'\(\s*(?:19|20)\d{2}[a-z]?\s*\)')
-
-                num_count = sum(1 for l in after_bib_lines if numbered_start_re.match(l))
-                mostly_numbered = num_count >= max(1, len(after_bib_lines) // 6)
-
-                merged_bib: list[str] = []
-                tail_lines: list[str] = []
-                in_appendix = False
-
-                for line in after_bib_lines:
-                    if len(line) <= 45 and appendix_header_re.match(line):
-                        in_appendix = True
-                    if in_appendix:
-                        tail_lines.append(line)
-                        continue
-
-                    is_new = False
-                    if mostly_numbered:
-                        if numbered_start_re.match(line):
-                            is_new = True
-                    else:
-                        if (
-                            numbered_start_re.match(line)
-                            or apa_start_re.match(line)
-                            or (year_parens_re.search(line[:75]) and line[0].isupper())
-                        ):
-                            is_new = True
-
-                    if is_new or not merged_bib:
-                        merged_bib.append(line)
-                    else:
-                        if merged_bib[-1].endswith(("/", "-", "_")) and (
-                            "http" in merged_bib[-1].lower() or "10." in merged_bib[-1] or "doi" in merged_bib[-1].lower()
-                        ):
-                            merged_bib[-1] = f"{merged_bib[-1]}{line}"
-                        else:
-                            merged_bib[-1] = f"{merged_bib[-1]} {line}"
-
-                paragraphs = body_lines + merged_bib + tail_lines
-            else:
-                paragraphs = raw_paragraphs
-        else:
-            doc = docx.Document(io.BytesIO(contents))
-            paragraphs = extract_all_paragraphs(doc)
-
-        if not paragraphs:
+        if parsed_bundle is None:
             raise HTTPException(
                 status_code=422,
                 detail="Belgeden metin okunamadı. PDF dosyası taranmış görüntü (OCR'sız) olabilir."
             )
 
-        body_text, bib_entries, duplicate_refs = parse_document_sections(paragraphs)
-        cited_numbers = extract_citations(body_text)
-        apa_citations = extract_apa_citations(body_text)
-        mention_analysis = verify_in_text_mentions(body_text, bib_entries)
+        paragraphs, body_text, bib_entries, duplicate_refs, cited_numbers, apa_citations, mention_analysis = parsed_bundle
 
         all_cited_bib_ids = cited_numbers.union(mention_analysis["matched_bib_ids_via_apa"])
         bib_keys = set(bib_entries.keys())
@@ -286,6 +305,11 @@ async def analyze_document(
             sent = ctx.get("sentence")
             if r_id and sent:
                 contexts_by_ref.setdefault(r_id, []).append(sent)
+
+        # Toplu DOI ön-doldurma (OpenAlex Batch): Doğruluk kaybı olmadan çoklu DOI'leri tek istekte önbelleğe alır
+        all_doc_dois = [info.get("doi") for info in bib_entries.values() if info.get("doi")]
+        if all_doc_dois:
+            await prefetch_dois_batch(all_doc_dois)
 
         tasks = [
             verify_reference_with_crossref(
@@ -919,6 +943,10 @@ async def analyze_article_references(
                 status_code=404,
                 detail="Bu makalenin açık kaynakça (reference) listesine Crossref, OpenAlex ve Semantic Scholar üzerinden erişilemedi."
             )
+
+        all_ref_dois = [info.get("doi") for info in refs_list if info.get("doi")]
+        if all_ref_dois:
+            await prefetch_dois_batch(all_ref_dois)
 
         tasks = [
             _verify_with_timeout(info, similarity_threshold=similarity_threshold, timeout_sec=15.0)
