@@ -90,14 +90,7 @@
         class="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-300 focus:outline-none focus:border-blue-500 resize-y"
       ></textarea>
 
-      <div class="flex items-center justify-between gap-2 flex-wrap">
-        <div class="flex items-center gap-1.5 flex-wrap text-xs">
-          <span class="text-slate-400">Hızlı Örnekler:</span>
-          <button type="button" id="btnSampleApa" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium">APA Örnek</button>
-          <button type="button" id="btnSampleIeee" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium">IEEE Örnek</button>
-          <button type="button" id="btnSampleWrong" class="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-medium">Hatalı Künye</button>
-          <button type="button" id="btnSampleFake" class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-medium">Uydurma Kaynak</button>
-        </div>
+      <div class="flex items-center justify-end">
         <button
           id="btnVerifyCitation"
           type="button"
@@ -924,22 +917,6 @@
 
       // APA / IEEE Künye Doğrulama Olayları
       document.getElementById('btnVerifyCitation').addEventListener('click', verifySingleCitation);
-      document.getElementById('btnSampleApa').addEventListener('click', () => {
-        document.getElementById('citationFormatSelect').value = 'APA';
-        document.getElementById('citationInput').value = 'He, K., Zhang, X., Ren, S., & Sun, J. (2016). Deep Residual Learning for Image Recognition. IEEE Conference on Computer Vision and Pattern Recognition (CVPR), 770-778. https://doi.org/10.1109/CVPR.2016.90';
-      });
-      document.getElementById('btnSampleIeee').addEventListener('click', () => {
-        document.getElementById('citationFormatSelect').value = 'IEEE';
-        document.getElementById('citationInput').value = '[1] A. Vaswani et al., "Attention Is All You Need," Advances in Neural Information Processing Systems (NeurIPS), 2017.';
-      });
-      document.getElementById('btnSampleWrong').addEventListener('click', () => {
-        document.getElementById('citationFormatSelect').value = 'APA';
-        document.getElementById('citationInput').value = 'Yilmaz, A., & Demir, B. (2021). Deep Residual Learning for Image Recognition. IEEE CVPR, 100-115. https://doi.org/10.1109/CVPR.2016.90';
-      });
-      document.getElementById('btnSampleFake').addEventListener('click', () => {
-        document.getElementById('citationFormatSelect').value = 'IEEE';
-        document.getElementById('citationInput').value = '[9] M. Z. K. Alperen, "Quantum Blockchain Hyper-Optimization for Smart Agriculture 2099," Journal of Imaginary Computing, pp. 12-45, 2024. doi: 10.9999/fake.2024.0001';
-      });
 
       // İsimle Arama Olayları
       document.getElementById('btnSearchTitle').addEventListener('click', searchArticlesByTitle);
